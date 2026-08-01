@@ -1,14 +1,15 @@
 {
-  "name": "teacher-email-helper",
+  "name": "snapcal",
   "version": "1.0.0",
-  "description": "Generates natural-sounding emails from students to teachers",
-  "main": "server.js",
-  "type": "module",
+  "private": true,
   "scripts": {
-    "start": "node server.js"
+    "dev": "next dev",
+    "build": "next build",
+    "start": "next start"
   },
   "dependencies": {
-    "dotenv": "^16.4.5",
-    "express": "^4.21.0"
+    "next": "15.1.6",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0"
   }
 }

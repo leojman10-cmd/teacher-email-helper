@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 
 const GOAL_KEY = 'snapcal.goal';
+const MACRO_GOALS_KEY = 'snapcal.macroGoals';
 const ENTRIES_PREFIX = 'snapcal.entries.';
 
 function todayKey() {
@@ -16,6 +17,22 @@ function loadGoal() {
   const raw = localStorage.getItem(GOAL_KEY);
   const n = parseInt(raw, 10);
   return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+function loadMacroGoals() {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(MACRO_GOALS_KEY) || 'null');
+    if (!parsed) return null;
+    const clean = {};
+    for (const key of ['protein', 'carbs', 'fat']) {
+      const n = parseInt(parsed[key], 10);
+      if (!Number.isFinite(n) || n <= 0) return null;
+      clean[key] = n;
+    }
+    return clean;
+  } catch {
+    return null;
+  }
 }
 
 function loadEntries(dateKey) {
@@ -79,6 +96,7 @@ function makeThumb(dataUrl, size = 96) {
 export default function App() {
   const [view, setView] = useState('loading'); // loading | goal | camera | preview | dashboard
   const [goal, setGoal] = useState(null);
+  const [macroGoals, setMacroGoals] = useState(null);
   const [dateKey, setDateKey] = useState('');
   const [entries, setEntries] = useState([]);
   const [photo, setPhoto] = useState(null);
@@ -87,11 +105,13 @@ export default function App() {
 
   useEffect(() => {
     const g = loadGoal();
+    const mg = loadMacroGoals();
     const dk = todayKey();
     setGoal(g);
+    setMacroGoals(mg);
     setDateKey(dk);
     setEntries(loadEntries(dk));
-    setView(g ? 'camera' : 'goal');
+    setView(g && mg ? 'camera' : 'goal');
   }, []);
 
   // If the app was left open across midnight, roll over to the new day.
@@ -207,14 +227,23 @@ export default function App() {
     setEntries((prev) => prev.filter((e) => e.id !== id));
   }, []);
 
-  const handleGoalSave = useCallback((value) => {
-    localStorage.setItem(GOAL_KEY, String(value));
-    setGoal(value);
-    setView('camera');
-  }, []);
+  const handleGoalSave = useCallback(
+    ({ calories, protein, carbs, fat }) => {
+      const isEdit = goal != null && macroGoals != null;
+      localStorage.setItem(GOAL_KEY, String(calories));
+      localStorage.setItem(MACRO_GOALS_KEY, JSON.stringify({ protein, carbs, fat }));
+      setGoal(calories);
+      setMacroGoals({ protein, carbs, fat });
+      setView(isEdit ? 'dashboard' : 'camera');
+    },
+    [goal, macroGoals]
+  );
 
   if (view === 'loading') return null;
-  if (view === 'goal') return <GoalSetup initial={goal} onSave={handleGoalSave} />;
+  if (view === 'goal')
+    return (
+      <GoalSetup initial={goal} initialMacros={macroGoals} onSave={handleGoalSave} />
+    );
   if (view === 'camera')
     return (
       <CameraScreen
@@ -240,6 +269,7 @@ export default function App() {
   return (
     <Dashboard
       goal={goal}
+      macroGoals={macroGoals}
       dateKey={dateKey}
       entries={entries}
       onScan={() => setView('camera')}
@@ -250,31 +280,114 @@ export default function App() {
   );
 }
 
-function GoalSetup({ initial, onSave }) {
-  const [value, setValue] = useState(initial ? String(initial) : '');
-  const n = parseInt(value, 10);
-  const valid = Number.isFinite(n) && n >= 500 && n <= 10000;
+// Default macro split for auto-suggestions: 30% protein / 40% carbs / 30% fat.
+function suggestMacros(calories) {
+  return {
+    protein: Math.round((calories * 0.3) / 4),
+    carbs: Math.round((calories * 0.4) / 4),
+    fat: Math.round((calories * 0.3) / 9),
+  };
+}
+
+function GoalSetup({ initial, initialMacros, onSave }) {
+  const isEdit = initial != null;
+  const [calories, setCalories] = useState(initial ? String(initial) : '');
+  const [macros, setMacros] = useState({
+    protein: initialMacros ? String(initialMacros.protein) : '',
+    carbs: initialMacros ? String(initialMacros.carbs) : '',
+    fat: initialMacros ? String(initialMacros.fat) : '',
+  });
+  // Once the user types their own number for a macro, stop auto-suggesting it.
+  const touched = useRef({
+    protein: !!initialMacros,
+    carbs: !!initialMacros,
+    fat: !!initialMacros,
+  });
+
+  const handleCalories = (raw) => {
+    setCalories(raw);
+    const n = parseInt(raw, 10);
+    if (!Number.isFinite(n) || n < 500) return;
+    const suggested = suggestMacros(n);
+    setMacros((prev) => ({
+      protein: touched.current.protein ? prev.protein : String(suggested.protein),
+      carbs: touched.current.carbs ? prev.carbs : String(suggested.carbs),
+      fat: touched.current.fat ? prev.fat : String(suggested.fat),
+    }));
+  };
+
+  const handleMacro = (key, raw) => {
+    touched.current[key] = true;
+    setMacros((prev) => ({ ...prev, [key]: raw }));
+  };
+
+  const cal = parseInt(calories, 10);
+  const p = parseInt(macros.protein, 10);
+  const c = parseInt(macros.carbs, 10);
+  const f = parseInt(macros.fat, 10);
+  const validNum = (n, max) => Number.isFinite(n) && n > 0 && n <= max;
+  const valid =
+    validNum(cal, 10000) &&
+    cal >= 500 &&
+    validNum(p, 1000) &&
+    validNum(c, 1500) &&
+    validNum(f, 1000);
+
+  const MACRO_FIELDS = [
+    { key: 'protein', label: 'Protein', color: 'var(--protein)' },
+    { key: 'carbs', label: 'Carbs', color: 'var(--carbs)' },
+    { key: 'fat', label: 'Fat', color: 'var(--fat)' },
+  ];
+
   return (
     <div className="screen goal-screen">
       <div className="goal-emoji">🥗</div>
-      <div className="goal-title">{initial ? 'Update your goal' : 'Set your daily goal'}</div>
+      <div className="goal-title">{isEdit ? 'Update your goals' : 'Set your daily goals'}</div>
       <div className="goal-sub">
-        {initial
-          ? 'Change your daily calorie target.'
-          : 'You only do this once. Every day your progress ring resets and fills up as you eat.'}
+        {isEdit
+          ? 'Change your daily calorie and macro targets.'
+          : 'You only do this once. Every day your rings reset and fill up as you eat.'}
       </div>
       <input
         className="goal-input"
         type="number"
         inputMode="numeric"
         placeholder="2000"
-        value={value}
-        onChange={(e) => setValue(e.target.value)}
+        value={calories}
+        onChange={(e) => handleCalories(e.target.value)}
         autoFocus
       />
       <div className="goal-sub">calories per day</div>
-      <button className="goal-save" disabled={!valid} onClick={() => onSave(n)}>
-        {initial ? 'Save' : "Let's go"}
+      <div className="macro-goal-row">
+        {MACRO_FIELDS.map(({ key, label, color }) => (
+          <div className="macro-goal-field" key={key}>
+            <div className="macro-goal-label" style={{ color }}>
+              {label}
+            </div>
+            <input
+              className="macro-goal-input"
+              type="number"
+              inputMode="numeric"
+              placeholder="0"
+              value={macros[key]}
+              onChange={(e) => handleMacro(key, e.target.value)}
+            />
+            <div className="macro-goal-unit">grams</div>
+          </div>
+        ))}
+      </div>
+      {!isEdit && (
+        <div className="goal-sub" style={{ fontSize: 13 }}>
+          Macro goals are auto-suggested from your calories — tweak them however
+          you like.
+        </div>
+      )}
+      <button
+        className="goal-save"
+        disabled={!valid}
+        onClick={() => onSave({ calories: cal, protein: p, carbs: c, fat: f })}
+      >
+        {isEdit ? 'Save' : "Let's go"}
       </button>
     </div>
   );
@@ -450,7 +563,47 @@ function PreviewScreen({ photo, onCaption, onRetake, onSubmit }) {
   );
 }
 
-function Dashboard({ goal, dateKey, entries, onScan, onEditGoal, onRetry, onRemove }) {
+function MacroRing({ label, eaten, goal, color }) {
+  const R = 30;
+  const C = 2 * Math.PI * R;
+  const progress = goal > 0 ? Math.min(1, eaten / goal) : 0;
+  return (
+    <div className="macro-ring">
+      <div className="macro-ring-box">
+        <svg className="ring-svg" width="76" height="76" viewBox="0 0 76 76">
+          <circle
+            cx="38"
+            cy="38"
+            r={R}
+            fill="none"
+            stroke="var(--ring-track)"
+            strokeWidth="7"
+          />
+          <circle
+            className="ring-progress"
+            cx="38"
+            cy="38"
+            r={R}
+            fill="none"
+            stroke={color}
+            strokeWidth="7"
+            strokeLinecap="round"
+            strokeDasharray={C}
+            strokeDashoffset={C * (1 - progress)}
+          />
+        </svg>
+        <div className="macro-ring-center">
+          {eaten}
+          <span>g</span>
+        </div>
+      </div>
+      <div className="macro-ring-label">{label}</div>
+      <div className="macro-ring-goal">of {goal}g</div>
+    </div>
+  );
+}
+
+function Dashboard({ goal, macroGoals, dateKey, entries, onScan, onEditGoal, onRetry, onRemove }) {
   const eaten = entries
     .filter((e) => e.status === 'done')
     .reduce((sum, e) => sum + (e.calories || 0), 0);
@@ -520,19 +673,25 @@ function Dashboard({ goal, dateKey, entries, onScan, onEditGoal, onRetry, onRemo
               </div>
             </div>
           </div>
-          <div className="macros-row">
-            <div className="macro-pill">
-              <div className="macro-val">{protein}g</div>
-              <div className="macro-name">Protein</div>
-            </div>
-            <div className="macro-pill">
-              <div className="macro-val">{carbs}g</div>
-              <div className="macro-name">Carbs</div>
-            </div>
-            <div className="macro-pill">
-              <div className="macro-val">{fat}g</div>
-              <div className="macro-name">Fat</div>
-            </div>
+          <div className="macro-rings-row">
+            <MacroRing
+              label="Protein"
+              eaten={protein}
+              goal={macroGoals?.protein || 0}
+              color="var(--protein)"
+            />
+            <MacroRing
+              label="Carbs"
+              eaten={carbs}
+              goal={macroGoals?.carbs || 0}
+              color="var(--carbs)"
+            />
+            <MacroRing
+              label="Fat"
+              eaten={fat}
+              goal={macroGoals?.fat || 0}
+              color="var(--fat)"
+            />
           </div>
         </div>
 

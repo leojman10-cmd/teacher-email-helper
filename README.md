@@ -1,48 +1,59 @@
-# Email My Teacher
+# SnapCal 📸🥗
 
-A tiny tool that turns "I don't know how to phrase this" into a natural-sounding
-email a student can send to their teacher. Generation is powered by a free Groq
-API key, so there's no card needed to get it running.
+A mobile-first calorie tracking app in the style of Cal AI. Open the app, the
+camera pops up, snap your food, and AI (OpenAI vision) estimates the calories
+and macros. A daily progress ring fills up as you eat toward your goal.
 
-## Setup
+## Features
 
-1. Get a free API key at https://console.groq.com (no credit card required).
-2. Copy `.env.example` to `.env` and fill in:
-   - `GROQ_API_KEY` — your Groq key
-   - `ADMIN_SECRET` — pick your own password, used to issue access codes
-3. Install dependencies:
-   ```
-   npm install
-   ```
-4. Run it:
-   ```
-   npm start
-   ```
-5. Open http://localhost:3000
+- **Camera-first**: the rear camera opens the moment you launch the app.
+- **Snapchat-style captions**: after taking a photo, tap it to type extra
+  details ("no dressing", "large portion") — the AI uses them to improve its
+  estimate.
+- **AI food recognition**: photos are analyzed by OpenAI (`gpt-4o-mini` vision)
+  and turned into a dish name + calories, protein, carbs, and fat.
+- **Daily progress ring**: set your calorie goal once; every day the ring
+  resets and completes as you hit your goal. Shown right after you log a meal,
+  along with everything you've eaten today.
+- **No account needed**: your goal and food log are stored on your phone
+  (browser localStorage) and reset daily.
 
-## How credits/codes work
+## Deploy to Vercel
 
-`codes.json` maps an access code to how many emails it can still generate.
-There's a `FREEBIE-TRY-IT` code with 3 free credits for testing.
+1. Push this repo to GitHub (already done if you're reading this there).
+2. Go to [vercel.com/new](https://vercel.com/new) and import this repository.
+   - If you're deploying from a branch instead of `main`, after the first
+     deploy go to **Settings → Git** or just open the branch's deployment
+     from the **Deployments** tab and hit **Promote to Production**.
+3. In the import screen (or later under **Settings → Environment Variables**),
+   add:
+   - `OPENAI_API_KEY` = your OpenAI API key from
+     [platform.openai.com/api-keys](https://platform.openai.com/api-keys)
+4. Deploy. Open the URL on your phone.
 
-When someone pays you (e.g. via Venmo), issue them a code:
+**Tip:** on iPhone, open the site in Safari → Share → **Add to Home Screen**.
+It launches full-screen like a native app, straight into the camera.
+
+> The camera requires HTTPS — Vercel URLs are HTTPS by default, so it just
+> works there. On first use your phone will ask for camera permission once.
+
+## Run locally
+
+```bash
+npm install
+cp .env.example .env.local   # then paste your real OpenAI key into .env.local
+npm run dev
 ```
-curl -X POST http://localhost:3000/api/admin/add-code \
-  -H "Content-Type: application/json" \
-  -d '{"secret": "YOUR_ADMIN_SECRET", "code": "ASH-7K2", "credits": 10}'
-```
-Pick a unique code per buyer (or per batch of friends), tell them the code,
-they type it into the form. Each generation uses 1 credit.
 
-## Deploying so people outside your house can use it
+Open http://localhost:3000. (On a phone on your local network the camera won't
+start over plain HTTP — deploy to Vercel to test the full camera flow.)
 
-Right now this only runs on your own laptop (`localhost`). To actually sell it
-at school, deploy it somewhere free like Render or Railway (or Vercel with a
-small adjustment for serverless functions), set the same environment
-variables there, and share the live URL instead of localhost.
+## How it works
 
-## A note on using this honestly
-
-This tool helps with *how* to say something, not *what actually happened*.
-It works best — and keeps the person using it out of trouble — when the facts
-they enter are true.
+- `app/page.js` — the whole mobile UI: goal setup → live camera → photo
+  preview with tap-to-caption → daily dashboard (progress ring + today's food).
+- `app/api/analyze/route.js` — Vercel serverless function that sends the photo
+  and your caption to OpenAI and returns structured nutrition JSON. Your API
+  key lives only on the server, never in the browser.
+- Data storage: `localStorage`, keyed by date, so the log automatically
+  resets each day while your goal is remembered forever.

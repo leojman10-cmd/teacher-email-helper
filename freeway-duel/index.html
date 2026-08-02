@@ -646,8 +646,8 @@ function nameTag(txt,color){
 }
 
 // ------------------------ entities -----------------------------------
-const player={ car:null, s:0, d:0, v:0, vLat:0, nitro:100, crashed:false, scrapeT:0,
-  driftT:0, yawVis:0 };
+const player={ car:null, s:0, d:0, v:0, vLat:0, psi:0, driftLean:0, nitro:100, crashed:false, scrapeT:0,
+  driftT:0 };
 const rival ={ car:null, s:0, d:0, v:0, lane:0, tag:null };
 const traffic=[];
 const TCOLORS=['#5a6472','#7a4a3a','#42505e','#6b6f5a','#89857b','#4a3f52','#33424e','#785f4a','#8a2c2c','#274a72'];
@@ -717,16 +717,19 @@ function updateTraffic(dt){
       if(t.blinkT>0){
         t.blinkT-=dt;
         if(t.blinkT<=1.4){
-          const tx=laneD(t.targetLane);
+          const tx=laneD(t.targetLane), prevD=t.d;
           t.d+=Math.sign(tx-t.d)*Math.min(Math.abs(tx-t.d),2.4*dt);
+          const psiT=Math.atan2((t.d-prevD)/Math.max(dt,1e-4), Math.max(12,t.v));
+          t.psi=(t.psi||0)+(psiT-(t.psi||0))*Math.min(1,6*dt);
           if(Math.abs(t.d-tx)<0.05){ t.d=tx; t.lane=t.targetLane; }
         }
       }
     }
+    t.psi=(t.psi||0)*(1-Math.min(1,3*dt));      // straighten back out after a merge
     t.s+=t.v*t.dir*dt;
     const p=posAt(t.s,t.d);
     t.car.g.position.set(p.x,0,p.z);
-    t.car.g.rotation.y=-p.hdg+(t.dir<0?Math.PI:0);
+    t.car.g.rotation.y=-p.hdg+t.psi+(t.dir<0?Math.PI:0);
     for(const w of t.car.wheels) w.children[0].rotation.x-=t.v*dt/0.35;
   }
   for(const t of traffic){ if(!t.active){
@@ -775,7 +778,11 @@ function aiDrive(self,P,dt,isRival){
     if(score>bestScore){bestScore=score;bestLane=l;}
   }
   const tx=laneD(bestLane);
+  const prevD=self.d;
   self.d+=Math.sign(tx-self.d)*Math.min(Math.abs(tx-self.d),P.latV*dt);
+  // yaw from actual lateral motion, so AI cars point where they're going
+  const psiT=Math.atan2((self.d-prevD)/Math.max(dt,1e-4), Math.max(12,self.v));
+  self.psi=(self.psi||0)+(psiT-(self.psi||0))*Math.min(1,7*dt);
   // corner-aware speed
   const c=curvAhead(self.s, Math.max(60,self.v*2.4));
   const vCorner=c>1e-5 ? Math.sqrt(P.grip/c)*P.corner : 1e9;
@@ -829,9 +836,10 @@ function stageRound(){
   if(player.car) scene.remove(player.car.g);
   player.car=makeCar('sport',save.paint);
   player.s=0; player.v=22; player.vLat=0;
-  player.nitro=playerStats().nitroCap; player.crashed=false; player.driftT=0; player.yawVis=0;
+  player.nitro=playerStats().nitroCap; player.crashed=false; player.driftT=0;
+  player.psi=0; player.driftLean=0;
   player.car.g.rotation.set(0,0,0);
-  rival.v=22;
+  rival.v=22; rival.psi=0;
   if(course.lanes>2){                       // side-by-side start
     player.d=laneD(2); rival.d=laneD(1); rival.s=0;
   }else{                                    // 2-lane: rival rolls 16 m ahead, same lane
@@ -982,6 +990,7 @@ function checkCollisions(){
   if(Math.abs(player.d)>half-0.95){
     const hard = player.v>52 || Math.abs(player.vLat)>7.5;
     player.d=Math.sign(player.d)*(half-0.95); player.vLat*=-0.15;
+    player.psi*=-0.15;                      // scrubbing the wall straightens the nose
     if(hard){ crashCause={why:'wall',v:Math.round(player.v),vLat:+player.vLat.toFixed(1)}; crash(); return; }
     if(player.scrapeT<=0){ sfx('scrape'); toast('WALL!',true); }
     player.scrapeT=0.4; player.v*=0.94;
@@ -1065,17 +1074,23 @@ function step(dt,rdt){
       const grip=st.grip*(drifting?st.driftGrip:1);
       const demand=player.v*player.v*Math.abs(curv);
       const steerAuth=st.latV*(drifting?st.driftSteer:1)*Math.min(1,0.35+player.v/50);
-      // steering spends the same grip budget the corner does: past the limit,
-      // steering fades and the car washes out toward the wall — brake or drift
-      let lat;
-      if(demand<=grip) lat=steer*steerAuth;
-      else{
+      // heading model: steering rotates the car (relative heading psi), and
+      // lateral motion is v·sin(psi) — the nose leads, the car follows.
+      // Steering spends the same grip budget the corner does: past the limit
+      // authority collapses and the car washes out toward the wall.
+      const latMax=st.latV*(drifting?1.35:1);
+      let psiMax=Math.min(0.42, Math.asin(Math.min(0.92, latMax/Math.max(12,player.v))));
+      let slide=0;
+      if(demand>grip){
         const over=demand-grip;
-        lat=steer*steerAuth*Math.max(0,1-over/grip) - Math.sign(curv)*over*0.35;
+        psiMax*=Math.max(0,1-over/grip);
+        slide=-Math.sign(curv)*over*0.35;
       }
-      player.vLat+=(lat-player.vLat)*Math.min(1,7*dt);
+      const resp=(drifting?st.driftSteer:1)*(3.5+save.upg.han*0.45);
+      player.psi+=((steer*psiMax)-player.psi)*Math.min(1,resp*dt);
+      player.vLat=player.v*Math.sin(player.psi)+slide;
       player.d+=player.vLat*dt;
-      player.s+=player.v*dt;
+      player.s+=player.v*Math.cos(player.psi)*dt;
       // drift bookkeeping + smoke
       if(drifting){
         player.driftT+=dt;
@@ -1087,7 +1102,9 @@ function step(dt,rdt){
         if(player.driftT>1.2) toast(`DRIFT +$${Math.round(player.driftT*22)}`,false);
         player.driftT=0;
       }
-      player.yawVis+=(((drifting?steer*0.5:0)+steer*0.06+player.vLat*0.012)-player.yawVis)*Math.min(1,8*dt);
+      // drifting kicks the tail out: the body over-rotates past the travel direction
+      const leanTarget=drifting?steer*0.42:0;
+      player.driftLean+=(leanTarget-player.driftLean)*Math.min(1,4.5*dt);
     }
     aiDrive(rival,rivalParams(),dt,true);
     updateTraffic(dt);
@@ -1138,15 +1155,19 @@ function renderFrame(rdt){
   const pp=posAt(player.s,player.d);
   if(!player.crashed){
     player.car.g.position.set(pp.x,0,pp.z);
-    player.car.g.rotation.set(0,-pp.hdg+player.yawVis,-player.vLat*0.03);
+    // body yaw = travel heading (psi) + drift over-rotation; roll leans out of the turn
+    player.car.g.rotation.set(0, -pp.hdg+player.psi+player.driftLean,
+      -(player.psi+player.driftLean)*0.28);
   }else{
     player.car.g.position.x=pp.x; player.car.g.position.z=pp.z;
   }
   for(const w of player.car.wheels) w.children[0].rotation.x-=player.v*rdt/0.35;
-  for(const w of player.car.fronts) w.rotation.y=((keys.KeyA?-1:0)+(keys.KeyD?1:0))*0.35+player.yawVis*0.5;
+  // front wheels counter-steer visibly when the tail is out
+  for(const w of player.car.fronts)
+    w.rotation.y=((keys.KeyA?-1:0)+(keys.KeyD?1:0))*0.34 - player.driftLean*0.9;
   const rp=posAt(rival.s,rival.d);
   rival.car.g.position.set(rp.x,0,rp.z);
-  rival.car.g.rotation.y=-rp.hdg;
+  rival.car.g.rotation.set(0,-rp.hdg+(rival.psi||0),-(rival.psi||0)*0.25);
   for(const w of rival.car.wheels) w.children[0].rotation.x-=rival.v*rdt/0.35;
 
   // chase camera: rigid along the road, smoothed height/offset

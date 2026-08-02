@@ -1,0 +1,725 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
+<title>GeoDash</title>
+<style>
+  html,body{margin:0;padding:0;height:100%;background:#05050e;overflow:hidden;
+    font-family:"Segoe UI",system-ui,sans-serif;-webkit-user-select:none;user-select:none;
+    touch-action:none;}
+  #game{display:block;width:100vw;height:100vh;cursor:pointer;}
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<script>
+"use strict";
+/* ============================================================
+   GeoDash — a Geometry Dash style rhythm platformer.
+   Physics runs at a fixed 60 Hz (like the original), input is
+   sampled on raw keydown/pointerdown for minimum latency.
+   All units are in "blocks" (1 block = 1 player size).
+   ============================================================ */
+
+// ---------- Physics constants (derived from GD's known values) ----------
+const DT       = 1/60;
+const SPEED    = 10.386;   // blocks/sec at 1x speed (GD "normal")
+const GRAV     = 115;      // blocks/sec^2 (GD cube gravity)
+const JUMP_V   = 22.36;    // blocks/sec  (GD cube jump velocity)
+const MAXFALL  = 28;
+const ORB_Y_V  = 22.36;    // yellow orb = full jump
+const ORB_P_V  = 17.5;     // pink orb = weaker hop
+const PAD_Y_V  = 27.6;     // yellow pad = big launch
+const PAD_P_V  = 18.4;     // pink pad = small launch
+const SHIP_UP  = 100;      // ship thrust (hold)
+const SHIP_DN  = 88;       // ship gravity (release)
+const SHIP_VM  = 13.5;     // ship terminal velocity
+const HALF     = 0.5;      // player half-size
+const HS       = 0.47;     // solid-collision half-size (slightly lenient)
+const HH       = 0.35;     // hazard-collision half-size (GD-style small hitbox)
+const LAND_TOL = 0.35;     // how deep a "landing" may clip before it counts as a wall hit
+const MODE_CUBE = 0, MODE_SHIP = 1;
+
+// ---------- Level data ----------
+const LVL = { blocks:[], spikes:[], orbs:[], pads:[], portals:[], pits:[], shipCeil:[] };
+let LEVEL_END = 0;
+
+function bl(x,y){ LVL.blocks.push({x,y}); }
+function pillar(x,y0,h){ for(let i=0;i<h;i++) bl(x,y0+i); }
+function sp(x,y=0,d=1){ LVL.spikes.push({x,y,d}); }
+function orb(x,y,k){ LVL.orbs.push({x,y,k}); }
+function pad(x,y,k){ LVL.pads.push({x,y,k}); }
+function portal(x,y0,y1,k){ LVL.portals.push({x,y0,y1,k}); }
+
+function buildLevel(){
+  // --- Section 1: warm-up jumps (0-65) ---
+  sp(20); sp(28); sp(36);
+  sp(46); sp(47);
+  sp(55);
+  sp(60); sp(61);
+
+  // --- Section 2: block hops & staircase (65-110) ---
+  bl(70,0);
+  sp(74); sp(75);
+  bl(78,0); bl(79,0); bl(80,0);
+  sp(83); sp(84);
+  bl(88,0); bl(89,0);
+  pillar(92,0,2); bl(93,1); bl(93,0);
+  pillar(96,0,3); bl(97,2); bl(97,1); bl(97,0);
+  sp(91); sp(94,0,1); // decor threat under the gaps
+  sp(99); sp(100); sp(101);
+
+  // --- Section 3: yellow-orb chain over the void (110-140) ---
+  LVL.pits.push([112.6,135.4]);
+  orb(116,0.5,'y'); orb(120,0.5,'y'); orb(124,0.5,'y'); orb(128,0.5,'y'); orb(132,0.5,'y');
+
+  // --- Section 4: launch pads (140-160) ---
+  pad(145,0,'p');
+  sp(146); sp(147);
+  pad(152,0,'y');
+  sp(153); sp(154); sp(155);
+
+  // --- Section 5: ship corridor (161-228) ---
+  portal(161,0,5,'ship');
+  LVL.shipCeil.push([161,228,9]);
+  pillar(172,0,2); pillar(173,0,2);
+  pillar(180,6,3); pillar(181,6,3);              // stalactite (6..9)
+  pillar(190,0,3); pillar(191,0,3);
+  pillar(198,5,4); pillar(199,5,4);              // stalactite (5..9)
+  for(let x=206;x<=218;x++){ bl(x,1); pillar(x,5,4); }  // tunnel: fly between y2 and y5
+  portal(227,0,9,'cube');
+
+  // --- Section 6: gravity flip on the ceiling (232-264) ---
+  portal(234,0,4,'gravUp');
+  for(let x=236;x<=262;x++) bl(x,7);             // ceiling to run on (underside at y7)
+  sp(242,7,-1);
+  sp(248,7,-1); sp(249,7,-1);
+  sp(255,7,-1);
+  portal(260,2,7,'gravDown');
+
+  // --- Section 7: the finale (265-305) ---
+  sp(270); sp(271); sp(272);                     // the triple
+  sp(278);
+  sp(284); sp(285);
+  orb(291,2,'p');
+  sp(291); sp(292);
+  sp(298); sp(299);
+  LEVEL_END = 305;
+}
+buildLevel();
+
+// Spatial index: bucket every object by floor(x) so per-frame lookups are O(1).
+const GRID = new Map();
+function gput(cx,type,o){ const k=cx|0; if(!GRID.has(k)) GRID.set(k,[]); GRID.get(k).push({type,o}); }
+for(const b of LVL.blocks)  gput(b.x,'b',b);
+for(const s of LVL.spikes)  gput(s.x,'s',s);
+for(const o of LVL.orbs)   { gput(o.x-1,'o',o); gput(o.x,'o',o); gput(o.x+1,'o',o); }
+for(const p of LVL.pads)    gput(p.x,'d',p);
+for(const p of LVL.portals) gput(p.x,'p',p);
+function near(x){
+  const out=[]; const c=Math.floor(x);
+  for(let i=c-1;i<=c+1;i++){ const l=GRID.get(i); if(l) for(const e of l) out.push(e); }
+  return out;
+}
+function inPit(x){ for(const p of LVL.pits) if(x>p[0]&&x<p[1]) return true; return false; }
+function shipCeilAt(x){ for(const r of LVL.shipCeil) if(x>=r[0]&&x<=r[1]) return r[2]; return null; }
+
+// ---------- Pure physics step (also used by the level solver) ----------
+function newState(){
+  return { x:-6, y:HALF, vy:0, g:1, mode:MODE_CUBE, ground:true, dead:false, won:false };
+}
+function physStep(s, held){
+  if(s.dead || s.won) return s;
+  const g = s.g;
+  const prevY = s.y;
+  s.x += SPEED*DT;
+
+  if(s.mode===MODE_CUBE){
+    if(s.ground && held){ s.vy = JUMP_V*g; s.ground=false; }
+    s.vy -= GRAV*g*DT;
+    if(s.vy*g < -MAXFALL) s.vy = -MAXFALL*g;
+  }else{ // ship
+    s.vy += (held ? SHIP_UP : -SHIP_DN)*g*DT;
+    if(s.vy >  SHIP_VM) s.vy =  SHIP_VM;
+    if(s.vy < -SHIP_VM) s.vy = -SHIP_VM;
+  }
+  s.y += s.vy*DT;
+  s.ground = false;
+
+  // implicit floor (only under normal gravity, and not over a pit)
+  if(g>0 && !inPit(s.x) && s.y-HALF<=0 && s.vy<=0){
+    s.y=HALF; s.vy=0; s.ground=true;
+  }
+  // implicit ship ceiling
+  if(s.mode===MODE_SHIP){
+    const c=shipCeilAt(s.x);
+    if(c!==null && s.y+HALF>=c && s.vy>=0){ s.y=c-HALF; s.vy=0; if(g<0) s.ground=true; }
+  }
+  if(s.y<-3 || s.y>40){ s.dead=true; return s; }
+
+  for(const e of near(s.x)){
+    const o=e.o;
+    if(e.type==='b'){
+      const bx=o.x+0.5, by=o.y+0.5;
+      if(Math.abs(s.x-bx)<HS+0.5 && Math.abs(s.y-by)<HS+0.5){
+        const falling = s.vy*g<=0;
+        const landY   = g>0 ? o.y+1 : o.y;       // surface the player stands on
+        const bumpY   = g>0 ? o.y   : o.y+1;     // surface hit with the head
+        const prevFoot= g>0 ? prevY-HALF : prevY+HALF;
+        const prevHead= g>0 ? prevY+HALF : prevY-HALF;
+        if(falling && (g>0 ? prevFoot>=landY-LAND_TOL : prevFoot<=landY+LAND_TOL)){
+          s.y = landY + g*HALF; s.vy=0; s.ground=true;
+        }else if(!falling && s.mode===MODE_SHIP &&
+                 (g>0 ? prevHead<=bumpY+LAND_TOL : prevHead>=bumpY-LAND_TOL)){
+          s.y = bumpY - g*HALF; s.vy=0;
+        }else{
+          s.dead=true; return s;
+        }
+      }
+    }else if(e.type==='s'){
+      const cx=o.x+0.5, cy=o.y+o.d*0.30;
+      if(Math.abs(s.x-cx)<HH+0.19 && Math.abs(s.y-cy)<HH+0.30){ s.dead=true; return s; }
+    }else if(e.type==='o'){
+      if(held && Math.abs(s.x-o.x)<0.9 && Math.abs(s.y-o.y)<0.9){
+        s.vy = (o.k==='y'?ORB_Y_V:ORB_P_V)*g; s.ground=false;
+      }
+    }else if(e.type==='d'){
+      const cx=o.x+0.5, cy=o.y+0.2*(s.g>0?1:-1)+ (s.g>0?0:0);
+      if(Math.abs(s.x-cx)<HALF+0.45 && Math.abs(s.y-(o.y+0.2))<HALF+0.30){
+        s.vy = (o.k==='y'?PAD_Y_V:PAD_P_V)*s.g; s.ground=false;
+      }
+    }else if(e.type==='p'){
+      if(s.x+HALF>o.x && s.x-HALF<o.x+1 && s.y+HALF>o.y0 && s.y-HALF<o.y1){
+        if(o.k==='ship' && s.mode!==MODE_SHIP){ s.mode=MODE_SHIP; s.vy*=0.3; }
+        else if(o.k==='cube' && s.mode!==MODE_CUBE){ s.mode=MODE_CUBE; }
+        else if(o.k==='gravUp')   s.g=-1;
+        else if(o.k==='gravDown') s.g= 1;
+      }
+    }
+  }
+  if(s.x>=LEVEL_END-2) s.won=true;
+  return s;
+}
+
+// ---------- Level solver: BFS over frames, proves the level is beatable ----------
+function solveLevel(){
+  const maxFrames = Math.ceil((LEVEL_END+8)/(SPEED*DT));
+  const start = newState();
+  const key = s => ((Math.round(s.y*50)+2000)*4096 + (Math.round(s.vy*5)+1024))*8 +
+                   (s.g>0?4:0)+(s.mode===MODE_SHIP?2:0)+(s.ground?1:0);
+  let layer = new Map([[key(start),{s:start,path:null,held:0}]]);
+  for(let f=0; f<maxFrames; f++){
+    const next = new Map();
+    for(const node of layer.values()){
+      for(const held of [0,1]){
+        const s = Object.assign({}, node.s);
+        physStep(s, !!held);
+        if(s.dead) continue;
+        if(s.won) { // reconstruct
+          const inputs=[held]; let n=node;
+          while(n && n.path!==null){ inputs.push(n.held); n=n.path; }
+          return {ok:true, frames:f+1, inputs:inputs.reverse(), states:layer.size};
+        }
+        const k=key(s);
+        if(!next.has(k)) next.set(k,{s,path:node,held});
+      }
+    }
+    if(next.size===0){
+      let far=0; for(const n of layer.values()) far=Math.max(far,n.s.x);
+      return {ok:false, diedAt:far, pct:Math.round(100*far/LEVEL_END)};
+    }
+    layer = next;
+  }
+  return {ok:false, diedAt:-1, pct:0};
+}
+window.__solveLevel = solveLevel;
+
+// ---------- Canvas / camera ----------
+const cv = document.getElementById('game');
+const cx = cv.getContext('2d');
+let W=1280,H=720,B=60,DPR=1;
+function resize(){
+  DPR = Math.min(window.devicePixelRatio||1, 2);
+  W = window.innerWidth; H = window.innerHeight;
+  cv.width = W*DPR; cv.height = H*DPR;
+  cv.style.width=W+'px'; cv.style.height=H+'px';
+  B = H/12;                       // 12 blocks of vertical view
+}
+window.addEventListener('resize', resize); resize();
+
+// ---------- Game state ----------
+const store = {
+  get best(){ return +(localStorage.getItem('geodash_best')||0); },
+  set best(v){ localStorage.setItem('geodash_best', v); },
+  get attempts(){ return +(localStorage.getItem('geodash_att')||0); },
+  set attempts(v){ localStorage.setItem('geodash_att', v); },
+  get muted(){ return localStorage.getItem('geodash_mute')==='1'; },
+  set muted(v){ localStorage.setItem('geodash_mute', v?'1':'0'); },
+};
+const game = {
+  scene:'menu',            // menu | play | dead | win | pause
+  s:newState(),
+  rot:0, attempt:0, deadT:0, camY:0, shake:0,
+  practice:false, checkpoint:null, cpTimer:0,
+  particles:[], t:0, winStats:null,
+  auto:false, autoInputs:null, autoFrame:0,
+};
+const input = { held:false };
+
+function startAttempt(fromCheckpoint){
+  const cp = fromCheckpoint && game.practice && game.checkpoint;
+  game.s = cp ? Object.assign({}, game.checkpoint) : newState();
+  game.s.dead=false; game.s.won=false;
+  game.rot=0; game.deadT=0; game.particles.length=0;
+  if(!cp){ game.attempt++; store.attempts=store.attempts+1; game.cpTimer=0; if(!game.practice) game.checkpoint=null; }
+  game.scene='play';
+  game.autoFrame = 0;
+  if(game.auto && !game.autoInputs){
+    const r=solveLevel();
+    game.autoInputs = r.ok ? r.inputs : null;
+  }
+}
+
+// ---------- Input (raw, zero-buffering-delay) ----------
+function press(){
+  if(game.scene==='menu'){ audio.init(); game.attempt=0; startAttempt(false); return; }
+  if(game.scene==='win'){ game.attempt=0; game.scene='menu'; return; }
+  if(game.scene==='pause'){ game.scene='play'; return; }
+  input.held=true;
+}
+window.addEventListener('keydown', e=>{
+  if(e.code==='Space'||e.code==='ArrowUp'||e.code==='KeyW'){
+    e.preventDefault();
+    if(!e.repeat) press();
+    input.held=true;                       // repeats keep it held regardless
+  }
+  else if(e.code==='Escape'){ if(game.scene==='play') game.scene='pause'; else if(game.scene==='pause') game.scene='play'; }
+  else if(e.code==='KeyM'){ store.muted=!store.muted; audio.setMuted(store.muted); }
+  else if(e.code==='KeyR'){ if(game.scene==='play'||game.scene==='pause'){ game.checkpoint=null; startAttempt(false);} }
+  else if(e.code==='KeyP'){ game.practice=!game.practice; game.checkpoint=null; if(game.scene==='play') startAttempt(false); }
+  else if(e.code==='KeyB'){ game.auto=!game.auto; game.autoInputs=null; if(game.scene==='play') startAttempt(false); }
+});
+window.addEventListener('keyup', e=>{
+  if(e.code==='Space'||e.code==='ArrowUp'||e.code==='KeyW') input.held=false;
+});
+cv.addEventListener('pointerdown', e=>{ e.preventDefault(); press(); });
+window.addEventListener('pointerup', ()=>{ input.held=false; });
+window.addEventListener('blur', ()=>{ input.held=false; if(game.scene==='play') game.scene='pause'; });
+
+// ---------- Procedural audio (original chiptune loop, WebAudio) ----------
+const audio = (()=>{
+  let ac=null, master=null, nextNote=0, step=0, timer=null;
+  const BPM=130, SPB=60/BPM, STEP=SPB/2;   // 8th notes
+  const bass=[0,0,12,0, 3,3,15,3, 5,5,17,5, 10,10,7,3];
+  const lead=[12,-1,15,-1, 17,-1,15,12, 10,-1,12,-1, 7,-1,-1,-1];
+  function freq(semi){ return 110*Math.pow(2,semi/12); }
+  function osc(type,f,t0,dur,vol,dest){
+    const o=ac.createOscillator(), g=ac.createGain();
+    o.type=type; o.frequency.value=f;
+    g.gain.setValueAtTime(vol,t0);
+    g.gain.exponentialRampToValueAtTime(0.001,t0+dur);
+    o.connect(g); g.connect(dest||master); o.start(t0); o.stop(t0+dur+0.02);
+  }
+  function kick(t0){
+    const o=ac.createOscillator(), g=ac.createGain();
+    o.frequency.setValueAtTime(150,t0);
+    o.frequency.exponentialRampToValueAtTime(40,t0+0.12);
+    g.gain.setValueAtTime(0.5,t0); g.gain.exponentialRampToValueAtTime(0.001,t0+0.14);
+    o.connect(g); g.connect(master); o.start(t0); o.stop(t0+0.15);
+  }
+  function hat(t0){
+    const len=ac.sampleRate*0.04, buf=ac.createBuffer(1,len,ac.sampleRate), d=buf.getChannelData(0);
+    for(let i=0;i<len;i++) d[i]=(Math.random()*2-1)*(1-i/len);
+    const src=ac.createBufferSource(); src.buffer=buf;
+    const f=ac.createBiquadFilter(); f.type='highpass'; f.frequency.value=6000;
+    const g=ac.createGain(); g.gain.value=0.12;
+    src.connect(f); f.connect(g); g.connect(master); src.start(t0);
+  }
+  function schedule(){
+    while(nextNote < ac.currentTime+0.12){
+      const i=step%16, t0=nextNote;
+      if(i%2===0) kick(t0); else hat(t0);
+      osc('square', freq(bass[i]-12), t0, STEP*0.9, 0.11);
+      const bar=Math.floor(step/16)%4;
+      if(bar>=2 && lead[i]>=0) osc('triangle', freq(lead[i]+12), t0, STEP*1.6, 0.10);
+      nextNote+=STEP; step++;
+    }
+  }
+  return {
+    init(){
+      if(ac) { if(ac.state==='suspended') ac.resume(); return; }
+      ac=new (window.AudioContext||window.webkitAudioContext)();
+      master=ac.createGain(); master.gain.value=store.muted?0:0.5; master.connect(ac.destination);
+      nextNote=ac.currentTime+0.05; step=0;
+      timer=setInterval(schedule,40);
+    },
+    setMuted(m){ if(master) master.gain.value=m?0:0.5; },
+    death(){
+      if(!ac||store.muted) return;
+      const t0=ac.currentTime;
+      const len=ac.sampleRate*0.25, buf=ac.createBuffer(1,len,ac.sampleRate), d=buf.getChannelData(0);
+      for(let i=0;i<len;i++) d[i]=(Math.random()*2-1)*(1-i/len);
+      const src=ac.createBufferSource(); src.buffer=buf;
+      const g=ac.createGain(); g.gain.value=0.3; src.connect(g); g.connect(master); src.start(t0);
+      osc('sawtooth',300,t0,0.3,0.2); osc('sawtooth',90,t0+0.05,0.3,0.2);
+    },
+    win(){
+      if(!ac||store.muted) return;
+      const t0=ac.currentTime;
+      [0,4,7,12,16].forEach((s,i)=>osc('triangle',freq(s+12),t0+i*0.09,0.35,0.2));
+    },
+    orb(){ if(ac&&!store.muted) osc('sine',900,ac.currentTime,0.08,0.15); },
+  };
+})();
+
+// ---------- Particles ----------
+function burst(x,y,color,n,spd){
+  for(let i=0;i<n;i++){
+    const a=Math.random()*Math.PI*2, v=(0.3+Math.random())*spd;
+    game.particles.push({x,y,vx:Math.cos(a)*v,vy:Math.sin(a)*v,life:1,sz:0.08+Math.random()*0.18,color});
+  }
+}
+function slideDust(){
+  const s=game.s;
+  game.particles.push({x:s.x-0.45, y:s.y-s.g*0.45, vx:-2-Math.random()*2, vy:(Math.random()*1.5)*s.g,
+    life:0.5, sz:0.05+Math.random()*0.09, color:'#9ff'});
+}
+
+// ---------- Tick (fixed 60 Hz) ----------
+function tick(){
+  game.t++;
+  // particles always update
+  for(let i=game.particles.length-1;i>=0;i--){
+    const p=game.particles[i];
+    p.x+=p.vx*DT; p.y+=p.vy*DT; p.vy-=20*DT; p.life-=DT*1.8;
+    if(p.life<=0) game.particles.splice(i,1);
+  }
+  if(game.shake>0) game.shake*=0.85;
+
+  if(game.scene==='dead'){
+    if(--game.deadT<=0) startAttempt(true);
+    return;
+  }
+  if(game.scene!=='play') return;
+
+  const s=game.s;
+  const prevGround=s.ground, prevVy=s.vy, prevMode=s.mode;
+
+  let held=input.held;
+  if(game.auto && game.autoInputs){
+    held = game.autoFrame<game.autoInputs.length ? !!game.autoInputs[game.autoFrame] : false;
+    game.autoFrame++;
+  }
+  physStep(s, held);
+
+  // cosmetic rotation
+  if(s.mode===MODE_CUBE){
+    if(!s.ground) game.rot += 5.4*DT*s.g*Math.PI;   // ~ level flip per jump
+    else { const q=Math.round(game.rot/(Math.PI/2))*(Math.PI/2); game.rot+=(q-game.rot)*0.5; }
+  }else game.rot = -s.vy*0.045*s.g;
+
+  if(prevGround && !s.ground && s.vy*s.g>10) burst(s.x-0.3, s.y-s.g*0.4, '#8ef', 4, 3);
+  if(!prevGround && s.ground) burst(s.x, s.y-s.g*0.5, '#8ef', 6, 3);
+  if(s.ground && game.t%4===0) slideDust();
+  if(Math.abs(s.vy-prevVy)>15 && !s.ground && prevVy*s.g<s.vy*s.g){ audio.orb(); burst(s.x,s.y,'#ff5',10,5); }
+  if(prevMode!==s.mode){ burst(s.x,s.y,'#f6f',18,6); game.shake=6; }
+
+  // practice checkpoints: drop one every ~2.5s of safe ground
+  if(game.practice){
+    if(s.ground && s.mode===MODE_CUBE) game.cpTimer++;
+    if(game.cpTimer>150){ game.cpTimer=0; game.checkpoint=Object.assign({},s); }
+  }
+
+  if(s.dead){
+    audio.death();
+    burst(s.x,s.y,'#4df',26,9); burst(s.x,s.y,'#fff',12,6);
+    game.shake=12; game.deadT=55; game.scene='dead';
+    const pct=Math.min(100,Math.round(100*Math.max(0,s.x)/LEVEL_END));
+    if(!game.practice && pct>store.best) store.best=pct;
+    return;
+  }
+  if(s.won){
+    audio.win();
+    if(!game.practice) store.best=100;
+    game.winStats={attempts:game.attempt, practice:game.practice};
+    game.scene='win';
+  }
+}
+
+// ---------- Rendering ----------
+function hueAt(x){ return (215 + x*0.55) % 360; }
+function px(wx){ return (wx-cam.x)*B; }
+function py(wy){ return H - (wy-cam.y)*B; }
+const cam={x:0,y:0};
+
+function roundRect(x,y,w,h,r){
+  cx.beginPath();
+  cx.moveTo(x+r,y); cx.arcTo(x+w,y,x+w,y+h,r); cx.arcTo(x+w,y+h,x,y+h,r);
+  cx.arcTo(x,y+h,x,y,r); cx.arcTo(x,y,x+w,y,r); cx.closePath();
+}
+function rng(i){ const v=Math.sin(i*127.1+311.7)*43758.5453; return v-Math.floor(v); }
+
+function drawBackground(hue){
+  const gr=cx.createLinearGradient(0,0,0,H);
+  gr.addColorStop(0, `hsl(${hue},70%,16%)`);
+  gr.addColorStop(0.7,`hsl(${(hue+30)%360},65%,9%)`);
+  gr.addColorStop(1, `hsl(${(hue+40)%360},60%,5%)`);
+  cx.fillStyle=gr; cx.fillRect(0,0,W,H);
+  // parallax layers of big soft squares
+  for(const [par,alpha,scale] of [[0.25,0.05,4],[0.5,0.08,2]]){
+    cx.fillStyle=`hsla(${hue},80%,60%,${alpha})`;
+    const span=scale*B*3, off=cam.x*B*par;
+    const first=Math.floor((off)/span)-1, count=Math.ceil(W/span)+3;
+    for(let i=first;i<first+count;i++){
+      const jx=rng(i)*span*0.5, jy=rng(i+50)*H*0.55, sz=(0.5+rng(i+99))*scale*B;
+      cx.save();
+      cx.translate(i*span-off+jx, H*0.12+jy);
+      cx.rotate(rng(i+7)*Math.PI);
+      cx.fillRect(-sz/2,-sz/2,sz,sz);
+      cx.restore();
+    }
+  }
+}
+
+function drawGround(hue){
+  const gy=py(0);
+  if(gy<H){
+    const gr=cx.createLinearGradient(0,gy,0,H);
+    gr.addColorStop(0,`hsl(${hue},45%,17%)`); gr.addColorStop(1,`hsl(${hue},45%,7%)`);
+    cx.fillStyle=gr;
+    // carve pits out of the floor
+    let sx=0;
+    const segs=[];
+    for(const p of LVL.pits){
+      const a=Math.max(0,px(p[0])), b=Math.min(W,px(p[1]));
+      if(b>0&&a<W) segs.push([a,b]);
+    }
+    segs.sort((u,v)=>u[0]-v[0]);
+    for(const [a,b] of segs){ if(a>sx) cx.fillRect(sx,gy,a-sx,H-gy); sx=Math.max(sx,b); }
+    if(sx<W) cx.fillRect(sx,gy,W-sx,H-gy);
+    // glowing edge line
+    cx.strokeStyle=`hsl(${hue},100%,75%)`; cx.lineWidth=2; cx.shadowColor=`hsl(${hue},100%,70%)`; cx.shadowBlur=10;
+    cx.beginPath();
+    let lx=0;
+    for(const [a,b] of segs){ cx.moveTo(lx,gy); cx.lineTo(a,gy); lx=b; }
+    cx.moveTo(lx,gy); cx.lineTo(W,gy); cx.stroke();
+    cx.shadowBlur=0;
+    // moving stripes
+    cx.strokeStyle='rgba(255,255,255,0.05)'; cx.lineWidth=1;
+    const sp2=B*2, off=(cam.x*B)%sp2;
+    for(let x=-off;x<W;x+=sp2){ cx.beginPath(); cx.moveTo(x,gy); cx.lineTo(x-B,H); cx.stroke(); }
+  }
+}
+
+function drawBlock(b,hue){
+  const x=px(b.x), y=py(b.y+1), s=B;
+  cx.fillStyle='#181828'; cx.fillRect(x,y,s+0.5,s+0.5);
+  cx.strokeStyle=`hsl(${hue},90%,70%)`; cx.lineWidth=2;
+  cx.strokeRect(x+1,y+1,s-2,s-2);
+  cx.fillStyle='rgba(255,255,255,0.07)'; cx.fillRect(x+3,y+3,s-6,4);
+}
+function drawSpike(s0,hue){
+  const x=px(s0.x), base=py(s0.y), s=B, d=s0.d;
+  cx.beginPath();
+  if(d>0){ cx.moveTo(x,base); cx.lineTo(x+s/2,base-s); cx.lineTo(x+s,base); }
+  else   { cx.moveTo(x,base); cx.lineTo(x+s/2,base+s); cx.lineTo(x+s,base); }
+  cx.closePath();
+  cx.fillStyle='#10101e'; cx.fill();
+  cx.strokeStyle=`hsl(${hue},95%,72%)`; cx.lineWidth=2;
+  cx.shadowColor=`hsl(${hue},95%,60%)`; cx.shadowBlur=6; cx.stroke(); cx.shadowBlur=0;
+}
+function drawOrb(o){
+  const x=px(o.x), y=py(o.y);
+  const col=o.k==='y'?'#ffd24a':'#ff7ad9';
+  const pulse=1+0.12*Math.sin(game.t*0.15+o.x);
+  cx.save(); cx.translate(x,y); cx.scale(pulse,pulse);
+  cx.shadowColor=col; cx.shadowBlur=18;
+  cx.fillStyle=col; cx.beginPath(); cx.arc(0,0,B*0.28,0,7); cx.fill();
+  cx.strokeStyle='#fff'; cx.lineWidth=2.5; cx.beginPath(); cx.arc(0,0,B*0.42,0,7); cx.stroke();
+  cx.shadowBlur=0; cx.fillStyle='rgba(255,255,255,0.85)';
+  cx.beginPath(); cx.arc(-B*0.08,-B*0.1,B*0.09,0,7); cx.fill();
+  cx.restore();
+}
+function drawPad(p){
+  const x=px(p.x), y=py(p.y);
+  const col=p.k==='y'?'#ffd24a':'#ff7ad9';
+  cx.shadowColor=col; cx.shadowBlur=14; cx.fillStyle=col;
+  cx.beginPath(); cx.ellipse(x+B/2, y-B*0.08, B*0.42, B*0.14, 0, Math.PI, 0); cx.closePath(); cx.fill();
+  cx.shadowBlur=0;
+}
+function drawPortal(p){
+  const x=px(p.x), yTop=py(p.y1), h=(p.y1-p.y0)*B;
+  const col={ship:'#e14aff',cube:'#4aff7c',gravUp:'#ffd24a',gravDown:'#57c8ff'}[p.k];
+  cx.save();
+  cx.shadowColor=col; cx.shadowBlur=20;
+  cx.strokeStyle=col; cx.lineWidth=5;
+  roundRect(x+B*0.22, yTop, B*0.56, h, B*0.3); cx.stroke();
+  cx.globalAlpha=0.25; cx.fillStyle=col;
+  roundRect(x+B*0.22, yTop, B*0.56, h, B*0.3); cx.fill();
+  cx.restore();
+  const icon={ship:'▲',cube:'■',gravUp:'⇧',gravDown:'⇩'}[p.k];
+  cx.fillStyle='#fff'; cx.font=`${B*0.5}px sans-serif`; cx.textAlign='center';
+  cx.fillText(icon, x+B*0.5, yTop+h/2+B*0.17);
+}
+function drawPlayer(){
+  const s=game.s;
+  if(game.scene==='dead') return;
+  const x=px(s.x), y=py(s.y);
+  cx.save(); cx.translate(x,y);
+  if(s.mode===MODE_SHIP){
+    cx.rotate(game.rot);
+    // hull
+    cx.shadowColor='#e14aff'; cx.shadowBlur=14;
+    cx.fillStyle='#d94aff';
+    cx.beginPath();
+    cx.moveTo(-B*0.55,B*0.28*s.g); cx.lineTo(B*0.6,B*0.05*s.g);
+    cx.lineTo(B*0.3,-B*0.12*s.g); cx.lineTo(-B*0.45,-B*0.12*s.g); cx.closePath(); cx.fill();
+    cx.shadowBlur=0;
+    // mini cube riding it
+    drawCubeIcon(0,-B*0.3*s.g,B*0.55,0);
+    // exhaust
+    cx.fillStyle='rgba(255,220,80,0.8)';
+    const fl=(0.3+0.2*Math.sin(game.t*0.9))*B;
+    cx.beginPath(); cx.moveTo(-B*0.55,B*0.18*s.g); cx.lineTo(-B*0.55-fl,B*0.08*s.g); cx.lineTo(-B*0.5,-B*0.02*s.g); cx.fill();
+  }else{
+    cx.rotate(game.rot);
+    drawCubeIcon(0,0,B,0);
+  }
+  cx.restore();
+}
+function drawCubeIcon(ox,oy,size,rot){
+  cx.save(); cx.translate(ox,oy); cx.rotate(rot);
+  const s=size*0.96, r=size*0.14;
+  cx.shadowColor='#33f7ff'; cx.shadowBlur=12;
+  cx.fillStyle='#12d8e8'; roundRect(-s/2,-s/2,s,s,r); cx.fill();
+  cx.shadowBlur=0;
+  cx.strokeStyle='#063a44'; cx.lineWidth=size*0.09; roundRect(-s/2,-s/2,s,s,r); cx.stroke();
+  cx.fillStyle='#aefcff'; roundRect(-s*0.32,-s*0.32,s*0.64,s*0.2,s*0.06); cx.fill();
+  cx.fillStyle='#063a44';
+  cx.fillRect(-s*0.26,-s*0.05,s*0.16,s*0.28);
+  cx.fillRect( s*0.10,-s*0.05,s*0.16,s*0.28);
+  cx.restore();
+}
+function drawParticles(){
+  for(const p of game.particles){
+    cx.globalAlpha=Math.max(0,p.life);
+    cx.fillStyle=p.color;
+    const s=p.sz*B;
+    cx.fillRect(px(p.x)-s/2, py(p.y)-s/2, s, s);
+  }
+  cx.globalAlpha=1;
+}
+function drawWorld(){
+  const s=game.s;
+  // camera
+  cam.x = s.x - (W/B)*0.3;
+  const targetY = Math.max(-1.2, Math.min(s.y-4.5, 6));
+  cam.y += (targetY-cam.y)*0.08;
+  if(game.shake>0.4){ cam.x+=(Math.random()-0.5)*game.shake/B; cam.y+=(Math.random()-0.5)*game.shake/B*0.6; }
+
+  const hue=hueAt(Math.max(0,s.x));
+  drawBackground(hue);
+  drawGround(hue);
+
+  const x0=cam.x-2, x1=cam.x+W/B+2;
+  for(const b of LVL.blocks)  if(b.x>x0-1&&b.x<x1) drawBlock(b,hue);
+  for(const p of LVL.portals) if(p.x>x0-1&&p.x<x1) drawPortal(p);
+  for(const p of LVL.pads)    if(p.x>x0-1&&p.x<x1) drawPad(p);
+  for(const o of LVL.orbs)    if(o.x>x0-1&&o.x<x1) drawOrb(o);
+  for(const sp0 of LVL.spikes)if(sp0.x>x0-1&&sp0.x<x1) drawSpike(sp0,hue);
+
+  // finish line
+  const fx=px(LEVEL_END-2);
+  if(fx>-B&&fx<W+B){
+    cx.fillStyle='rgba(255,255,255,0.15)'; cx.fillRect(fx,0,B*0.2,H);
+    for(let i=0;i<12;i++){ cx.fillStyle=i%2?'#fff':'#111'; cx.fillRect(fx, py(0)-(i+1)*B*0.5, B*0.2, B*0.5); }
+  }
+  // practice checkpoint diamond
+  if(game.practice && game.checkpoint){
+    const cX=px(game.checkpoint.x), cY=py(game.checkpoint.y);
+    if(cX>-B&&cX<W+B){
+      cx.save(); cx.translate(cX,cY-B); cx.rotate(Math.PI/4);
+      cx.fillStyle='#5f5'; cx.shadowColor='#5f5'; cx.shadowBlur=12;
+      cx.fillRect(-B*0.14,-B*0.14,B*0.28,B*0.28); cx.restore(); cx.shadowBlur=0;
+    }
+  }
+  // attempt text in-world (like GD)
+  const ax=px(-4);
+  if(ax>-300&&ax<W+40 && game.attempt>0){
+    cx.fillStyle='rgba(255,255,255,0.9)';
+    cx.font=`bold ${B*0.75}px "Segoe UI",sans-serif`; cx.textAlign='left';
+    cx.fillText(`Attempt ${game.attempt}`, ax, py(4.5));
+  }
+  drawParticles();
+  drawPlayer();
+}
+function drawHUD(){
+  const pct=Math.min(100, Math.max(0, 100*game.s.x/LEVEL_END));
+  // progress bar
+  const bw=Math.min(W*0.5, 520), bx=(W-bw)/2, by=14;
+  cx.fillStyle='rgba(0,0,0,0.45)'; roundRect(bx,by,bw,10,5); cx.fill();
+  cx.fillStyle='#4df06c'; if(pct>0){ roundRect(bx,by,Math.max(10,bw*pct/100),10,5); cx.fill(); }
+  cx.fillStyle='#fff'; cx.font='bold 13px "Segoe UI",sans-serif'; cx.textAlign='center';
+  cx.fillText(`${Math.floor(pct)}%`, W/2, by+26);
+  if(game.practice){ cx.fillStyle='#5f5'; cx.textAlign='left'; cx.fillText('PRACTICE MODE (P to exit)', 14, 24); }
+  if(game.auto){ cx.fillStyle='#fd5'; cx.textAlign='left'; cx.fillText('AUTO BOT (B to exit)', 14, game.practice?42:24); }
+}
+function overlay(alpha){ cx.fillStyle=`rgba(3,3,12,${alpha})`; cx.fillRect(0,0,W,H); }
+function bigText(txt,y,size,color,glow){
+  cx.save(); cx.textAlign='center';
+  cx.font=`900 ${size}px "Segoe UI",Impact,sans-serif`;
+  if(glow){ cx.shadowColor=glow; cx.shadowBlur=24; }
+  cx.fillStyle=color; cx.fillText(txt, W/2, y); cx.restore();
+}
+function drawMenu(){
+  cam.x = game.t*0.02*SPEED; cam.y=0;
+  drawBackground(hueAt(cam.x)); drawGround(hueAt(cam.x));
+  // bouncing demo cube
+  const bt=(game.t%50)/50, jy=4*bt*(1-bt)*2.2;
+  cx.save(); cx.translate(W*0.3, py(0.5+jy)); cx.rotate(bt*Math.PI); drawCubeIcon(0,0,B,0); cx.restore();
+  overlay(0.35);
+  bigText('GEODASH', H*0.32, Math.min(W*0.12,110), '#fff', '#2ee6ff');
+  bigText('a Geometry Dash style rhythm platformer', H*0.32+40, 17, '#9adfff');
+  const blink=0.6+0.4*Math.sin(game.t*0.08);
+  cx.globalAlpha=blink;
+  bigText('PRESS SPACE / CLICK TO PLAY', H*0.55, 26, '#fff');
+  cx.globalAlpha=1;
+  bigText('SPACE · W · ↑ · CLICK — jump  (hold to keep jumping / fly the ship)', H*0.66, 15, '#cfd8ff');
+  bigText('P practice · R restart · M mute · Esc pause · B auto-bot showcase', H*0.66+24, 15, '#8fa0c8');
+  if(store.best>0) bigText(`BEST: ${store.best}%   ·   TOTAL ATTEMPTS: ${store.attempts}`, H*0.82, 18, '#4df06c');
+}
+function drawPause(){
+  drawWorld(); drawHUD(); overlay(0.55);
+  bigText('PAUSED', H*0.42, 64, '#fff', '#2ee6ff');
+  bigText('SPACE to resume · R to restart', H*0.55, 20, '#cfd8ff');
+}
+function drawWin(){
+  drawWorld(); overlay(0.55);
+  bigText('LEVEL COMPLETE!', H*0.38, Math.min(W*0.08,72), '#ffd24a', '#ffb300');
+  const st=game.winStats||{};
+  bigText(st.practice ? 'completed in practice mode' : `attempts: ${st.attempts}`, H*0.5, 22, '#fff');
+  bigText('PRESS SPACE FOR MENU', H*0.62, 20, '#9adfff');
+  if(game.t%3===0) burst(cam.x+(W/B)*(0.2+0.6*rng(game.t)), cam.y+3+5*rng(game.t+1), ['#ffd24a','#4df06c','#ff7ad9','#2ee6ff'][game.t%4], 3, 8);
+}
+
+// ---------- Main loop: fixed-step physics, rAF rendering ----------
+let last=performance.now(), acc=0;
+function frame(now){
+  acc += Math.min(now-last, 100); last=now;
+  while(acc >= 1000/60){ tick(); acc -= 1000/60; }
+  cx.setTransform(DPR,0,0,DPR,0,0);
+  if(game.scene==='menu') drawMenu();
+  else if(game.scene==='pause') drawPause();
+  else if(game.scene==='win') drawWin();
+  else { drawWorld(); drawHUD(); }
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+
+// auto-bot via URL: ?auto=1
+if(new URLSearchParams(location.search).get('auto')==='1'){ game.auto=true; }
+window.__game = game;   // debug/testing hook
+</script>
+</body>
+</html>
